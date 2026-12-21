@@ -5,6 +5,9 @@
     aiu use <account> [-p profile]   point Hermes profile(s) at a Claude account
     aiu add claude|chatgpt <label>   add an account and open its sign-in in Terminal
     aiu remove <account>             drop an account from the dashboard (keeps its login folder)
+    aiu auto on|off|status [-p profile] [--chatgpt-model M | --no-chatgpt]
+                                     auto-switch: rotate through every Claude account on limits,
+                                     then fall back to ChatGPT
 
 Runs on the Hermes runtime's Python (see ./aiu). Stdlib + pyyaml only.
 """
@@ -34,6 +37,9 @@ SETTING = f"plugins.entries.{PLUGIN}.settings.claude_config_dir"
 PY = sys.executable
 HERMES_BIN = os.environ.get("HERMES_BIN") or "/Applications/Hermes Agent.app/Contents/Resources/agent-payload/bin/hermes"
 CACHE_TTL = 90  # seconds between automatic re-probes of one account
+CONFIG_DIR_KEY = "claude-config-dir:"  # how the Claude plugin stores a config-folder login in the credential pool
+DEFAULT_CHATGPT_MODEL = "gpt-6.3-astra"
+SYNC_EVERY = 60  # seconds between background pool syncs while auto-switch is on
 
 _lock = threading.Lock()
 _cache = {}  # account id -> {"at": ts, "data": {...}}
@@ -59,10 +65,38 @@ def load_accounts():
     return json.loads(ACCOUNTS_FILE.read_text())["accounts"]
 
 
-def save_accounts(accounts):
+def _doc():
+    try:
+        return json.loads(ACCOUNTS_FILE.read_text())
+    except (OSError, ValueError):
+        return {"accounts": []}
+
+
+def _write_doc(doc):
     tmp = ACCOUNTS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"accounts": accounts}, indent=2) + "\n")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n")
     tmp.replace(ACCOUNTS_FILE)
+
+
+def save_accounts(accounts):
+    doc = _doc()
+    doc["accounts"] = accounts
+    _write_doc(doc)
+
+
+def auto_settings():
+    """``{"profiles": [...], "chatgpt_model": str|None, "added_fallback": {profile: entry}}``"""
+    auto = _doc().get("auto") or {}
+    auto.setdefault("profiles", [])
+    auto.setdefault("chatgpt_model", DEFAULT_CHATGPT_MODEL)
+    auto.setdefault("added_fallback", {})
+    return auto
+
+
+def save_auto_settings(auto):
+    doc = _doc()
+    doc["auto"] = auto
+    _write_doc(doc)
 
 
 def find_account(key):
@@ -82,6 +116,47 @@ def find_account(key):
 
 
 # ---------------------------------------------------------------- Hermes profiles
+def profile_home(name):
+    return HERMES_ROOT if name == "default" else HERMES_ROOT / "profiles" / name
+
+
+def _auth(name):
+    try:
+        return json.loads((profile_home(name) / "auth.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def read_pool(name):
+    """This profile's pooled Claude logins in priority order, with rotation state. Never returns tokens."""
+    now = time.time()
+    rows = []
+    for e in (_auth(name).get("credential_pool") or {}).get(PLUGIN) or []:
+        key = e.get("access_token") or ""
+        folder = key[len(CONFIG_DIR_KEY):].strip() if key.startswith(CONFIG_DIR_KEY) else None
+        try:
+            reset = float(e.get("last_error_reset_at") or 0)
+        except (TypeError, ValueError):
+            reset = 0.0
+        status = e.get("last_status") or "ok"
+        benched = status == "exhausted" and (reset == 0 or reset > now)
+        rows.append({"id": e.get("id"), "label": e.get("label"), "priority": e.get("priority", 0),
+                     "dir": folder, "kind": "config_dir" if folder else "token", "status": status,
+                     "benched": benched, "reset_at": reset or None, "signed_out": status == "dead",
+                     "error": e.get("last_error_message") or e.get("last_error_reason")})
+    rows.sort(key=lambda r: r["priority"])
+    current = next((r for r in rows if not r["benched"] and not r["signed_out"]), None)
+    for r in rows:
+        r["current"] = r is current
+    return rows
+
+
+def has_chatgpt_login(name):
+    auth = _auth(name)
+    return bool((auth.get("providers") or {}).get("openai-codex") or
+                (auth.get("credential_pool") or {}).get("openai-codex"))
+
+
 def profiles():
     """Every Hermes profile with its model provider and the Claude login folder it uses."""
     out = []
@@ -95,13 +170,14 @@ def profiles():
         model = cfg.get("model") or {}
         settings = (((cfg.get("plugins") or {}).get("entries") or {}).get(PLUGIN) or {}).get("settings") or {}
         configured = (settings.get("claude_config_dir") or "").strip()
-        pooled = 0
-        try:
-            auth = json.loads((home / "auth.json").read_text())
-            pooled = len((auth.get("credential_pool") or {}).get(PLUGIN) or [])
-        except Exception:
-            pass
+        pool = read_pool(name)
+        pooled = len(pool)
+        auto = auto_settings()
         out.append({
+            "auto": name in auto["profiles"],
+            "pool": pool,
+            "fallback": cfg.get("fallback_providers") or [],
+            "has_chatgpt": has_chatgpt_login(name),
             "name": name,
             "provider": model.get("provider") or "",
             "model": model.get("default") or "",
@@ -113,14 +189,23 @@ def profiles():
     return out
 
 
+def hermes(profile, *args, check=True):
+    """Run the Hermes CLI against one profile; (ok, output)."""
+    res = subprocess.run([HERMES_BIN, "-p", profile, *args], capture_output=True, text=True, timeout=90,
+                         stdin=subprocess.DEVNULL)
+    out = (res.stdout + res.stderr).strip()
+    if check and res.returncode != 0:
+        raise RuntimeError(f"hermes -p {profile} {args[0]} {args[1] if len(args) > 1 else ''} failed: {out[-300:]}")
+    return res.returncode == 0, out
+
+
 def hermes_config_set(profile, key, value):
-    cmd = [HERMES_BIN, "-p", profile, "config", "set", key, value]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if res.returncode != 0:
-        raise RuntimeError(f"hermes -p {profile} config set failed: {(res.stderr or res.stdout).strip()[:300]}")
+    hermes(profile, "config", "set", key, value)
 
 
 def use_account(account_key, profile_names=None):
+    """Make an account the one Hermes uses. In auto-switch profiles it moves to the top of the rotation
+    (Hermes falls through the rest in dashboard order); elsewhere it becomes the profile's only login."""
     acct = find_account(account_key)
     if acct["kind"] != "claude":
         raise SystemExit(f"{acct['label']} is a ChatGPT account; Hermes switching is for Claude accounts.")
@@ -128,17 +213,177 @@ def use_account(account_key, profile_names=None):
     if not profile_names:
         profile_names = [p["name"] for p in all_profiles if p["uses_claude"]]
     known = {p["name"]: p for p in all_profiles}
-    changed, warnings = [], []
     for name in profile_names:
         if name not in known:
             raise SystemExit(f"Unknown Hermes profile {name!r}")
-        hermes_config_set(name, SETTING, acct["config_dir"])
-        changed.append(name)
-        if known[name]["pooled_logins"]:
+    # Dashboard order is the rotation order: put this account first among the Claude accounts.
+    accounts = load_accounts()
+    accounts.sort(key=lambda a: 0 if a["id"] == acct["id"] else 1)
+    save_accounts(accounts)
+    auto = auto_settings()
+    changed, warnings = [], []
+    for name in profile_names:
+        hermes_config_set(name, SETTING, acct["config_dir"])  # also the login used if the pool is ever emptied
+        if name in auto["profiles"]:
+            r = sync_pool(name)
+            warnings += r["notes"]
+            mine = _norm(acct["config_dir"])
+            row = next((x for x in read_pool(name) if x["dir"] and _norm(x["dir"]) == mine), None)
+            if row and row["benched"]:
+                warnings.append(f"{name}: {acct['label']} is at its limit, so Hermes keeps using the next account "
+                                "until it resets.")
+        elif known[name]["pooled_logins"]:
             warnings.append(f"{name}: has {known[name]['pooled_logins']} Claude login(s) in its credential pool, "
-                            "which take precedence over this setting. Remove them with "
-                            f"`hermes -p {name} auth remove {PLUGIN} <label>` for switching to apply.")
+                            "which take precedence. Turn auto-switch on for it, or remove them with "
+                            f"`hermes -p {name} auth remove {PLUGIN} <label>`.")
+        changed.append(name)
     return {"account": acct["label"], "config_dir": acct["config_dir"], "profiles": changed, "warnings": warnings}
+
+
+# ---------------------------------------------------------------- auto-switch (Hermes credential pool)
+_sync_lock = threading.Lock()
+_last_sync = {"at": 0.0}
+
+
+def _managed(folder):
+    """Pool rows this tool may remove: the default login and the folders it creates."""
+    n = _norm(folder)
+    return n == _norm(HOME / ".claude") or n.startswith(_norm(CLAUDE_ACCOUNTS_DIR) + "/")
+
+
+def _usable(acct):
+    """Signed in, as far as the last probe knows (an account never probed yet is skipped until it is)."""
+    u = (_cache.get(acct["id"]) or {}).get("data") or {}
+    return bool(u.get("signed_in"))
+
+
+def _windows_open(acct):
+    u = (_cache.get(acct["id"]) or {}).get("data") or {}
+    used = [w.get("percent") for w in u.get("windows") or [] if w.get("scope") != "model"]
+    return bool(u.get("ok")) and bool(used) and all(p is not None and p < 100 for p in used)
+
+
+def sync_pool(name):
+    """Make the profile's Claude pool match the dashboard: every signed-in Claude account, in dashboard order.
+    Hermes (fill_first) then stays on the first usable one and moves down the list on a plan limit."""
+    notes = []
+    if any(a["kind"] == "claude" and a["id"] not in _cache for a in load_accounts()):
+        usage()  # a fresh process (the CLI) has not probed yet; never sync on unknown sign-in state
+    with _sync_lock:
+        claude = [a for a in load_accounts() if a["kind"] == "claude"]
+        wanted = [a for a in claude if _usable(a)]
+        want_dirs = [_norm(a["config_dir"]) for a in wanted]
+        pool = read_pool(name)
+        have = {_norm(r["dir"]): r for r in pool if r["dir"]}
+        # 1. drop rows for accounts removed from the dashboard (only folders this tool manages)
+        for d, r in have.items():
+            if d not in want_dirs and _managed(d) and not any(_norm(a["config_dir"]) == d for a in claude):
+                hermes(name, "auth", "remove", PLUGIN, r["id"], check=False)
+        # 2. add accounts that are missing
+        for a, d in zip(wanted, want_dirs):
+            if d in have:
+                continue
+            ok, out = hermes(name, "auth", "add", PLUGIN, "--api-key", d, "--label", a["label"], check=False)
+            if not ok or "Not added" in out:
+                reason = next((ln for ln in out.splitlines() if "Not added" in ln), out.splitlines()[-1] if out else "")
+                notes.append(f"{name}: could not add {a['label']}: {reason.strip()[:200]}")
+        # 3. put the pool in dashboard order
+        pool = read_pool(name)
+        order = {d: i for i, d in enumerate(want_dirs)}
+        ranked = sorted((r for r in pool if r["dir"] and _norm(r["dir"]) in order), key=lambda r: order[_norm(r["dir"])])
+        if [r["id"] for r in ranked] != [r["id"] for r in pool if r in ranked]:
+            for i, r in enumerate(ranked):
+                hermes(name, "auth", "priority", PLUGIN, r["id"], str(i), check=False)
+        # 4. a login Hermes benched whose limits have since reopened (early reset, reset credit) rejoins now
+        for r in read_pool(name):
+            acct = next((a for a in claude if r["dir"] and _norm(a["config_dir"]) == _norm(r["dir"])), None)
+            if r["benched"] and acct and _windows_open(acct):
+                hermes(name, "auth", "reset", PLUGIN, r["id"], check=False)
+        _last_sync["at"] = time.time()
+    return {"profile": name, "notes": notes}
+
+
+def _set_fallback(name, model):
+    """Append ChatGPT to the profile's fallback chain (used once every Claude login is benched)."""
+    import yaml as _y
+    cfg = _y.safe_load((profile_home(name) / "config.yaml").read_text()) or {}
+    chain = list(cfg.get("fallback_providers") or [])
+    if any((e or {}).get("provider") == "openai-codex" for e in chain):
+        return None
+    entry = {"provider": "openai-codex", "model": model}
+    hermes_config_set(name, "fallback_providers", json.dumps(chain + [entry]))
+    return entry
+
+
+def _clear_fallback(name, entry):
+    import yaml as _y
+    cfg = _y.safe_load((profile_home(name) / "config.yaml").read_text()) or {}
+    chain = [e for e in (cfg.get("fallback_providers") or []) if e != entry]
+    hermes_config_set(name, "fallback_providers", json.dumps(chain))
+
+
+def auto_on(profile_names=None, chatgpt_model=DEFAULT_CHATGPT_MODEL):
+    all_profiles = {p["name"]: p for p in profiles()}
+    names = profile_names or [n for n, p in all_profiles.items() if p["uses_claude"]]
+    usage()  # know which accounts are signed in before filling the pools
+    auto = auto_settings()
+    auto["chatgpt_model"] = chatgpt_model
+    notes = []
+    for name in names:
+        if name not in all_profiles:
+            raise SystemExit(f"Unknown Hermes profile {name!r}")
+        if name not in auto["profiles"]:
+            auto["profiles"].append(name)
+        save_auto_settings(auto)
+        notes += sync_pool(name)["notes"]
+        if chatgpt_model:
+            if not all_profiles[name]["has_chatgpt"]:
+                notes.append(f"{name}: no ChatGPT login, so no ChatGPT fallback. Add one with "
+                             f"`hermes -p {name} auth add openai-codex`, then turn auto-switch on again.")
+            else:
+                added = _set_fallback(name, chatgpt_model)
+                if added:
+                    auto["added_fallback"][name] = added
+        save_auto_settings(auto)
+    return {"profiles": names, "notes": notes}
+
+
+def auto_off(profile_names=None):
+    auto = auto_settings()
+    names = profile_names or list(auto["profiles"])
+    claude = [a for a in load_accounts() if a["kind"] == "claude"]
+    for name in names:
+        pool = read_pool(name)
+        current = next((r for r in pool if r["current"]), None)
+        for r in pool:
+            if r["dir"] and _managed(r["dir"]):
+                hermes(name, "auth", "remove", PLUGIN, r["id"], check=False)
+        # Stay on whichever account Hermes was using, as the profile's single login.
+        if current and current["dir"]:
+            hermes_config_set(name, SETTING, current["dir"].replace(str(HOME), "~", 1))
+        elif claude:
+            hermes_config_set(name, SETTING, claude[0]["config_dir"])
+        added = auto["added_fallback"].pop(name, None)
+        if added:
+            _clear_fallback(name, added)
+        if name in auto["profiles"]:
+            auto["profiles"].remove(name)
+        save_auto_settings(auto)
+    return {"profiles": names}
+
+
+def background_sync():
+    """While auto-switch is on: pick up newly signed-in accounts and reopened limits."""
+    while True:
+        time.sleep(SYNC_EVERY)
+        try:
+            names = auto_settings()["profiles"]
+            if names:
+                usage()
+                for name in names:
+                    sync_pool(name)
+        except Exception as exc:  # keep the loop alive; report on the next state read
+            print(f"auto-switch sync failed: {type(exc).__name__}: {exc}", flush=True)
 
 
 # ---------------------------------------------------------------- usage probes
@@ -178,10 +423,28 @@ def state(force=False, only=None):
         row = dict(a)
         row["usage"] = data.get(a["id"])
         if a["kind"] == "claude":
-            row["active_in"] = [p["name"] for p in profs
-                                if p["uses_claude"] and _norm(p["claude_config_dir"]) == _norm(a["config_dir"])]
+            mine = _norm(a["config_dir"])
+            row["active_in"], row["rotation"] = [], {}
+            for p in profs:
+                if not p["uses_claude"]:
+                    continue
+                pooled = [r for r in p["pool"] if r["dir"]]
+                if p["pooled_logins"]:
+                    r = next((r for r in pooled if _norm(r["dir"]) == mine), None)
+                    if r:
+                        row["rotation"][p["name"]] = {"position": pooled.index(r) + 1, "of": len(pooled),
+                                                      "current": r["current"], "benched": r["benched"],
+                                                      "signed_out": r["signed_out"], "reset_at": r["reset_at"]}
+                        if r["current"]:
+                            row["active_in"].append(p["name"])
+                elif _norm(p["claude_config_dir"]) == mine:
+                    row["active_in"].append(p["name"])
         rows.append(row)
-    return {"accounts": rows, "profiles": profs, "generated_at": time.time()}
+    for p in profs:  # every Claude login benched: Hermes is on its fallback chain
+        p["exhausted"] = bool(p["pooled_logins"]) and not any(r["current"] for r in p["pool"])
+    auto = auto_settings()
+    return {"accounts": rows, "profiles": profs, "generated_at": time.time(),
+            "auto": {"profiles": auto["profiles"], "chatgpt_model": auto["chatgpt_model"]}}
 
 
 # ---------------------------------------------------------------- add / sign in
@@ -233,6 +496,9 @@ def remove_account(key):
     acct = find_account(key)
     save_accounts([a for a in load_accounts() if a["id"] != acct["id"]])
     _cache.pop(acct["id"], None)
+    if acct["kind"] == "claude":
+        for name in auto_settings()["profiles"]:
+            sync_pool(name)  # takes it out of Hermes' rotation too
     return acct
 
 
@@ -299,7 +565,15 @@ class Handler(BaseHTTPRequestHandler):
                 result = rename_account(body["account"], body["label"].strip())
             elif path == "/api/refresh":
                 usage(force=True, only=body.get("account"))
+                for name in auto_settings()["profiles"]:
+                    sync_pool(name)
                 result = {"ok": True}
+            elif path == "/api/auto":
+                names = body.get("profiles") or None
+                if body.get("enabled"):
+                    result = auto_on(names, body.get("chatgpt_model", auto_settings()["chatgpt_model"]) or None)
+                else:
+                    result = auto_off(names)
             else:
                 return self._send(404, {"error": "not found"})
             return self._send(200, {"ok": True, "result": result})
@@ -313,6 +587,7 @@ def serve(port):
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"AI usage dashboard on http://127.0.0.1:{port}", flush=True)
     threading.Thread(target=usage, daemon=True).start()  # warm the cache
+    threading.Thread(target=background_sync, daemon=True).start()
     httpd.serve_forever()
 
 
@@ -329,6 +604,14 @@ def cli_list(force):
         u = a.get("usage") or {}
         who = u.get("email") or ""
         tag = f"  ◀ in use by {', '.join(a['active_in'])}" if a.get("active_in") else ""
+        for prof, r in (a.get("rotation") or {}).items():
+            if r["benched"]:
+                when = time.strftime("%a %H:%M", time.localtime(r["reset_at"])) if r["reset_at"] else "cooldown"
+                tag += f"  [{prof}: #{r['position']} paused until {when}]"
+            elif r["signed_out"]:
+                tag += f"  [{prof}: #{r['position']} signed out]"
+            elif not r["current"]:
+                tag += f"  [{prof}: #{r['position']} of {r['of']}]"
         print(f"\n{a['label']}  [{a['kind']}]  {who}  {u.get('plan') or ''}{tag}")
         print(f"  id: {a['id']}")
         if u.get("error"):
@@ -339,7 +622,14 @@ def cli_list(force):
             print(f"  · {d}")
     print("\nHermes profiles on Claude:")
     for p in st["profiles"]:
-        if p["uses_claude"]:
+        if not p["uses_claude"]:
+            continue
+        if p["auto"]:
+            fb = ", ".join(f"{e.get('provider')}/{e.get('model')}" for e in p["fallback"]) or "none"
+            state_ = "ALL CLAUDE ACCOUNTS AT LIMIT, on fallback" if p["exhausted"] else \
+                next((f"on {r['label']}" for r in p["pool"] if r["current"]), "")
+            print(f"  {p['name']:<20} auto-switch ON across {p['pooled_logins']} accounts, {state_}; then: {fb}")
+        else:
             warn = f"  (⚠ {p['pooled_logins']} pooled login(s) override this)" if p["pooled_logins"] else ""
             print(f"  {p['name']:<20} {p['claude_config_dir']}{warn}")
 
@@ -355,11 +645,34 @@ def main():
     s = sub.add_parser("signin"); s.add_argument("account")
     s = sub.add_parser("remove"); s.add_argument("account")
     s = sub.add_parser("json")
+    s = sub.add_parser("auto"); s.add_argument("mode", choices=["on", "off", "status"])
+    s.add_argument("-p", "--profile", action="append")
+    s.add_argument("--chatgpt-model", default=DEFAULT_CHATGPT_MODEL)
+    s.add_argument("--no-chatgpt", action="store_true")
     args = ap.parse_args()
     if args.cmd == "serve":
         serve(args.port)
     elif args.cmd == "list":
         cli_list(force=not args.cached)
+    elif args.cmd == "auto":
+        if args.mode == "on":
+            r = auto_on(args.profile, None if args.no_chatgpt else args.chatgpt_model)
+            print(f"Auto-switch on for {', '.join(r['profiles'])}.")
+            for n in r["notes"]:
+                print("⚠ " + n)
+        elif args.mode == "off":
+            r = auto_off(args.profile)
+            print(f"Auto-switch off for {', '.join(r['profiles']) or 'no profiles'}.")
+        for p in profiles():
+            if p["name"] in auto_settings()["profiles"] or (args.profile and p["name"] in args.profile):
+                print(f"\n{p['name']}: auto-switch {'ON' if p['auto'] else 'off'}")
+                for i, r in enumerate(p["pool"], 1):
+                    st = "IN USE" if r["current"] else "signed out" if r["signed_out"] else \
+                        ("paused until " + time.strftime("%a %H:%M", time.localtime(r["reset_at"])) if r["benched"] and r["reset_at"]
+                         else "paused" if r["benched"] else "ready")
+                    print(f"  #{i} {r['label']:<28} {st}")
+                for e in p["fallback"]:
+                    print(f"  then → {e.get('provider')} / {e.get('model')}")
     elif args.cmd == "json":
         print(json.dumps(state(force=True), indent=2, default=str))
     elif args.cmd == "use":

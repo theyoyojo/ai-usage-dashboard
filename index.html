@@ -58,6 +58,17 @@
   .profiles { display: flex; gap: 8px; flex-wrap: wrap; }
   .profiles label { display: flex; gap: 6px; align-items: center; background: var(--card); border: 1px solid var(--border); padding: 6px 10px; border-radius: 8px; font-size: 13px; cursor: pointer; }
   .profiles label small { color: var(--muted); }
+  .autobar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; font-size: 13px; }
+  .autobar .muted { color: var(--muted); font-size: 12px; }
+  .switch { position: relative; width: 36px; height: 20px; flex: none; cursor: pointer; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch i { position: absolute; inset: 0; background: var(--border); border-radius: 99px; transition: .2s; }
+  .switch i::after { content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px; background: #fff; border-radius: 50%; transition: .2s; }
+  .switch input:checked + i { background: var(--ok); }
+  .switch input:checked + i::after { transform: translateX(16px); }
+  .badge.queue { color: var(--fg); }
+  .badge.paused { color: var(--warn); border-color: var(--warn); }
+  .banner { background: color-mix(in srgb, var(--warn) 14%, transparent); border: 1px solid var(--warn); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; font-size: 13px; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--card2); border: 1px solid var(--border); padding: 10px 16px; border-radius: 10px; box-shadow: 0 8px 30px #0006; max-width: 640px; font-size: 13px; z-index: 9; }
   .toast.bad { border-color: var(--bad); }
   dialog { background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; width: min(420px, 92vw); }
@@ -97,6 +108,8 @@
 <main>
   <div class="summary" id="summary"></div>
   <h2>Hermes profiles that switch together</h2>
+  <div id="banner"></div>
+  <div class="autobar" id="autobar"></div>
   <div class="profiles" id="profiles"></div>
   <h2>Claude</h2>
   <div class="grid" id="claude"></div>
@@ -158,8 +171,34 @@ function render() {
   if (!selectedProfiles.size) claudeProfiles.forEach(p => selectedProfiles.add(p.name));
   $("#profiles").innerHTML = claudeProfiles.map(p => `
     <label title="${esc(p.model)}"><input type="checkbox" data-prof="${esc(p.name)}" ${selectedProfiles.has(p.name) ? "checked" : ""}>
-    ${esc(p.name)} <small>→ ${esc(p.claude_config_dir)}</small>${p.pooled_logins ? ` <small style="color:var(--warn)">⚠ pool overrides</small>` : ""}</label>`).join("")
+    ${esc(p.name)} <small>${p.auto ? (p.exhausted ? "→ all Claude at limit" : "→ " + esc((p.pool.find(r => r.current) || {}).label || "")) + ` · ${p.pooled_logins} in rotation` : "→ " + esc(p.claude_config_dir)}</small>${!p.auto && p.pooled_logins ? ` <small style="color:var(--warn)">⚠ pool overrides</small>` : ""}</label>`).join("")
     || `<span class="sub">No Hermes profile is on the Claude subscription provider.</span>`;
+  // Auto-switch toggle: on when every ticked profile has it on.
+  const ticked = claudeProfiles.filter(p => selectedProfiles.has(p.name));
+  const autoOn = ticked.length > 0 && ticked.every(p => p.auto);
+  const fb = [...new Set(ticked.filter(p => p.auto).flatMap(p => p.fallback.map(e => e.model)))];
+  const noGpt = ticked.filter(p => p.auto && !p.fallback.some(e => e.provider === "openai-codex")).map(p => p.name);
+  $("#autobar").innerHTML = `
+    <label class="switch"><input type="checkbox" id="autoToggle" ${autoOn ? "checked" : ""}><i></i></label>
+    <b>Auto-switch</b>
+    <span class="muted">${autoOn
+      ? `When an account hits its 5-hour or weekly limit, Hermes moves to the next one below${fb.length ? `, then to ChatGPT (${esc(fb.join(", "))})` : ""}. “Use first” sets the order.`
+      : "Off: Hermes stays on one Claude account until you switch it."}
+      ${autoOn && noGpt.length ? ` <span style="color:var(--warn)">No ChatGPT fallback on ${esc(noGpt.join(", "))} (no ChatGPT login there).</span>` : ""}</span>`;
+  $("#autoToggle").onchange = async e => {
+    const enabled = e.target.checked, profiles = ticked.map(p => p.name);
+    if (!profiles.length) { e.target.checked = !enabled; return toast("Tick at least one Hermes profile.", true); }
+    $("#autobar .muted").innerHTML = `<span class="spin"></span> ${enabled ? "Adding your Claude accounts to Hermes…" : "Turning off…"}`;
+    try {
+      const r = (await api("/api/auto", { enabled, profiles })).result;
+      toast(enabled ? `Auto-switch on for ${r.profiles.join(", ")}.` : `Auto-switch off. Hermes stays on the account it was using.`);
+      (r.notes || []).forEach(n => toast(n, true));
+      native("changed");
+    } catch (err) { toast(err.message, true); }
+    await load(false);
+  };
+  const out = claudeProfiles.filter(p => p.auto && p.exhausted).map(p => p.name);
+  $("#banner").innerHTML = out.length ? `<div class="banner">⚠ Every Claude account is at its limit for <b>${esc(out.join(", "))}</b>. Hermes is using its fallback (ChatGPT) until the first one resets.</div>` : "";
   document.querySelectorAll("[data-prof]").forEach(cb => cb.onchange = () => {
     cb.checked ? selectedProfiles.add(cb.dataset.prof) : selectedProfiles.delete(cb.dataset.prof);
     localStorage.setItem("aiu.profiles", JSON.stringify([...selectedProfiles]));
@@ -182,6 +221,21 @@ function render() {
   wire();
 }
 
+function rotationBadge(a) {
+  const r = Object.entries(a.rotation || {});
+  if (!r.length) return "";
+  const [prof, x] = r[0];
+  if (x.signed_out) return `<span class="badge bad" title="${esc(prof)}">Signed out · skipped</span>`;
+  if (x.benched) return `<span class="badge paused" title="Hermes skips this account until its limit resets">Paused${x.reset_at ? " until " + esc(new Date(x.reset_at * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })) : ""}</span>`;
+  return `<span class="badge queue" title="Order Hermes moves through when an account hits its limit">#${x.position} of ${x.of}</span>`;
+}
+function useButton(a, active, u) {
+  const inAuto = Object.keys(a.rotation || {}).length > 0;
+  const label = inAuto ? (active ? "In use" : "Use first") : (active ? "Re-apply" : "Use in Hermes");
+  const tip = inAuto ? "Move to the top of the rotation" : (u.ok ? "" : "This login is not working right now");
+  return `<button class="${active ? "" : "primary"}" data-use="${esc(a.id)}" title="${tip}" ${inAuto && active ? "disabled" : ""}>${label}</button>`;
+}
+
 function card(a) {
   const u = a.usage || {};
   const active = (a.active_in || []).length > 0;
@@ -199,14 +253,14 @@ function card(a) {
         <div class="sub">${esc(u.email || "")}${u.plan ? " · " + esc(u.plan) : ""}</div>
         <div class="sub">${esc(where)}</div>
       </div>
-      <div class="menu">${active ? `<span class="badge inuse">Hermes: ${esc(a.active_in.join(", "))}</span>` : a.usage && !u.ok ? `<span class="badge bad">needs attention</span>` : ""}</div>
+      <div class="menu">${active ? `<span class="badge inuse">Hermes: ${esc(a.active_in.join(", "))}</span>` : a.usage && !u.ok ? `<span class="badge bad">needs attention</span>` : rotationBadge(a)}</div>
     </div>
     ${!a.usage ? `<div class="sub"><span class="spin"></span> checking…</div>` : ""}
     ${u.error ? `<div class="err">${esc(u.error)}</div>` : ""}
     ${wins}
     ${(u.details || []).length ? `<div class="details">${u.details.map(d => `<span>${esc(d)}</span>`).join("")}</div>` : ""}
     <div class="actions">
-      ${a.kind === "claude" ? `<button class="${active ? "" : "primary"}" data-use="${esc(a.id)}" ${u.ok ? "" : "title='This login is not working right now'"}>${active ? "Re-apply" : "Use in Hermes"}</button>` : ""}
+      ${a.kind === "claude" ? useButton(a, active, u) : ""}
       ${!u.signed_in ? `<button data-signin="${esc(a.id)}">Sign in</button>` : ""}
       <button class="ghost" data-refresh="${esc(a.id)}">↻</button>
       <button class="ghost" data-remove="${esc(a.id)}" title="Remove from dashboard">✕</button>

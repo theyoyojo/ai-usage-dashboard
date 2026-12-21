@@ -216,7 +216,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                 let windows = ((account["usage"] as? [String: Any])?["windows"] as? [[String: Any]]) ?? []
                 return windows.filter { ($0["scope"] as? String) != "model" }.compactMap { $0["percent"] as? Double }
             }
-            if let worst = percents.max() {
+            let profiles = (state["profiles"] as? [[String: Any]]) ?? []
+            if profiles.contains(where: { ($0["auto"] as? Bool) == true && ($0["exhausted"] as? Bool) == true }) {
+                // Every Claude account is at its limit: Hermes is on the ChatGPT fallback.
+                statusItem.button?.title = " GPT"
+                statusItem.button?.contentTintColor = .systemOrange
+            } else if let worst = percents.max() {
                 statusItem.button?.title = " \(Int(worst.rounded()))%"
                 statusItem.button?.contentTintColor = worst >= 90 ? .systemRed : worst >= 70 ? .systemOrange : nil
             } else {
