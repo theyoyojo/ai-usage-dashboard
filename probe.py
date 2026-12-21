@@ -3,6 +3,7 @@
     probe.py claude  <config_dir>
     probe.py chatgpt hermes:<hermes_home>     # the openai-codex login Hermes holds for that profile
     probe.py chatgpt codex:<codex_home>       # a Codex CLI login folder (auth.json)
+    probe.py redeem  <source> [force]         # spend one banked ChatGPT limit reset (Hermes' `/usage reset`)
 
 Prints one JSON object. Never prints tokens. No model inference is sent: Claude limits come
 from Claude Code's own zero-inference `get_usage` control request, ChatGPT limits from the
@@ -128,8 +129,9 @@ def _codex_payload_to_out(payload, out):
     if credits.get("has_credits") and _num(credits.get("balance")) is not None:
         out["details"].append(f"Credits balance: ${float(credits['balance']):.2f}")
     banked = ((payload.get("rate_limit_reset_credits") or {}).get("available_count"))
-    if _num(banked):
-        out["details"].append(f"Banked limit resets: {int(banked)}")
+    out["resets_available"] = int(banked) if _num(banked) else 0
+    if out["resets_available"]:
+        out["details"].append(f"Banked limit resets: {out['resets_available']}")
     if rl.get("limit_reached"):
         out["details"].append("Limit reached")
     plan = payload.get("plan_type")
@@ -171,8 +173,35 @@ def probe_chatgpt(source):
     return out
 
 
+def redeem(source, force):
+    """One banked reset through Hermes' own redeemer: it refuses (unless force) when no window is used up,
+    because a reset restores the whole 5-hour + weekly allowance."""
+    kind, _, where = source.partition(":")
+    where = os.path.expanduser(where)
+    api_key = None
+    if kind == "hermes":
+        os.environ["HERMES_HOME"] = where
+    elif kind == "codex":
+        tokens = (json.load(open(os.path.join(where, "auth.json"))).get("tokens") or {})
+        api_key = tokens.get("access_token")
+        if not api_key:
+            return {"status": "unavailable", "message": "That Codex folder has no ChatGPT login"}
+    else:
+        return {"status": "unavailable", "message": f"Unknown ChatGPT source {source!r}"}
+    from agent.account_usage import redeem_codex_reset_credit
+    res = redeem_codex_reset_credit(api_key=api_key, force=force)
+    return {"status": res.status, "message": res.message, "redeemed": res.redeemed,
+            "available_count": res.available_count, "windows_reset": res.windows_reset}
+
+
 def main():
     kind, arg = sys.argv[1], sys.argv[2]
+    if kind == "redeem":
+        try:
+            print(json.dumps(redeem(arg, len(sys.argv) > 3 and sys.argv[3] == "force")))
+        except Exception as exc:
+            print(json.dumps({"status": "unavailable", "message": f"{type(exc).__name__}"}))
+        return
     try:
         out = probe_claude(arg) if kind == "claude" else probe_chatgpt(arg)
     except Exception as exc:  # report the class + status only; never a token

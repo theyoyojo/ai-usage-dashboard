@@ -8,6 +8,14 @@
     aiu auto on|off|status [-p profile] [--chatgpt-model M | --no-chatgpt]
                                      auto-switch: rotate through every Claude account on limits,
                                      then fall back to ChatGPT
+    aiu agents                       every Hermes agent: model, auto-switch, ChatGPT backup
+    aiu agent new <name> [--from A]  create an agent (copying agent A); Claude agents join auto-switch
+    aiu agent claude|chatgpt <name>  move an agent to the Claude / ChatGPT subscription
+    aiu agent restore <name>         undo the move (back to the model it had before)
+    aiu agent auto <name> on|off     auto-switch for one agent
+    aiu agent login <name>           sign the agent in to ChatGPT (adds the ChatGPT backup)
+    aiu reset <account> [--force]    spend a banked limit reset (ChatGPT; Claude opens claude.ai)
+    aiu new-agents on|off            whether new Claude agents join auto-switch by themselves
 
 Runs on the Hermes runtime's Python (see ./aiu). Stdlib + pyyaml only.
 """
@@ -90,6 +98,11 @@ def auto_settings():
     auto.setdefault("profiles", [])
     auto.setdefault("chatgpt_model", DEFAULT_CHATGPT_MODEL)
     auto.setdefault("added_fallback", {})
+    auto.setdefault("new_agents", True)      # Claude agents that appear later join auto-switch by themselves
+    auto.setdefault("opted_out", [])         # agents whose auto-switch you turned off; never re-enrolled
+    auto.setdefault("previous_models", {})   # model block an agent had before "Move to Claude" (for undo)
+    # agents that existed before ChatGPT-agent enrolment: existing ChatGPT agents are not switched on by themselves
+    auto.setdefault("known_agents", None)
     return auto
 
 
@@ -174,14 +187,19 @@ def profiles():
         pooled = len(pool)
         auto = auto_settings()
         out.append({
+            "opted_out": name in auto["opted_out"],
+            "can_restore": name in auto["previous_models"],
             "auto": name in auto["profiles"],
             "pool": pool,
+            # every Claude login benched: Hermes is on its fallback chain
+            "exhausted": bool(pool) and not any(x["current"] for x in pool),
             "fallback": cfg.get("fallback_providers") or [],
             "has_chatgpt": has_chatgpt_login(name),
             "name": name,
             "provider": model.get("provider") or "",
             "model": model.get("default") or "",
             "uses_claude": model.get("provider") == PLUGIN,
+            "uses_chatgpt": model.get("provider") == "openai-codex",
             "claude_config_dir": configured or "~/.claude",
             "explicit": bool(configured),
             "pooled_logins": pooled,
@@ -241,7 +259,16 @@ def use_account(account_key, profile_names=None):
 
 
 # ---------------------------------------------------------------- auto-switch (Hermes credential pool)
-_sync_lock = threading.Lock()
+# One pool change at a time: the background sync must never re-add rows that auto_off is removing.
+_sync_lock = threading.RLock()
+
+
+def _locked(fn):
+    def wrapper(*args, **kwargs):
+        with _sync_lock:
+            return fn(*args, **kwargs)
+    wrapper.__name__, wrapper.__doc__ = fn.__name__, fn.__doc__
+    return wrapper
 _last_sync = {"at": 0.0}
 
 
@@ -270,6 +297,8 @@ def sync_pool(name):
     if any(a["kind"] == "claude" and a["id"] not in _cache for a in load_accounts()):
         usage()  # a fresh process (the CLI) has not probed yet; never sync on unknown sign-in state
     with _sync_lock:
+        if name not in auto_settings()["profiles"]:
+            return {"profile": name, "notes": []}  # turned off while this sync waited for the lock
         claude = [a for a in load_accounts() if a["kind"] == "claude"]
         wanted = [a for a in claude if _usable(a)]
         want_dirs = [_norm(a["config_dir"]) for a in wanted]
@@ -303,16 +332,46 @@ def sync_pool(name):
     return {"profile": name, "notes": notes}
 
 
-def _set_fallback(name, model):
-    """Append ChatGPT to the profile's fallback chain (used once every Claude login is benched)."""
+def _set_fallback(name, entry):
+    """Append ``entry`` to the agent's fallback chain unless that provider is already in it."""
     import yaml as _y
     cfg = _y.safe_load((profile_home(name) / "config.yaml").read_text()) or {}
     chain = list(cfg.get("fallback_providers") or [])
-    if any((e or {}).get("provider") == "openai-codex" for e in chain):
+    if any((e or {}).get("provider") == entry["provider"] for e in chain):
         return None
-    entry = {"provider": "openai-codex", "model": model}
     hermes_config_set(name, "fallback_providers", json.dumps(chain + [entry]))
     return entry
+
+
+def _claude_model():
+    src = next((p for p in profiles() if p["uses_claude"]), None)
+    return (src or {}).get("model") or CLAUDE_MODEL_FALLBACK["default"]
+
+
+def _ensure_backup(name, prof, auto, notes):
+    """The other subscription as the agent's backup: ChatGPT behind a Claude agent (needs a ChatGPT login),
+    Claude (with every Claude account) behind a ChatGPT agent. Drops a backup this tool added that now
+    points at the agent's own provider (after a move)."""
+    primary = prof["provider"]
+    mine = auto["added_fallback"].get(name)
+    if mine and mine.get("provider") == primary:
+        _clear_fallback(name, mine)
+        auto["added_fallback"].pop(name, None)
+    if prof["uses_claude"]:
+        if not auto["chatgpt_model"]:
+            return
+        if not prof["has_chatgpt"]:
+            notes.append(f"{name}: no ChatGPT login, so no ChatGPT backup. Use “Add ChatGPT backup” "
+                         f"(or `aiu agent login {name}`).")
+            return
+        entry = {"provider": "openai-codex", "model": auto["chatgpt_model"]}
+    elif prof["uses_chatgpt"]:
+        entry = {"provider": PLUGIN, "model": _claude_model(), "base_url": f"process://{PLUGIN}"}
+    else:
+        return
+    added = _set_fallback(name, entry)
+    if added:
+        auto["added_fallback"][name] = added
 
 
 def _clear_fallback(name, entry):
@@ -323,8 +382,18 @@ def _clear_fallback(name, entry):
 
 
 def auto_on(profile_names=None, chatgpt_model=DEFAULT_CHATGPT_MODEL):
+    with _sync_lock:
+        return _auto_on(profile_names, chatgpt_model)
+
+
+def auto_off(profile_names=None):
+    with _sync_lock:
+        return _auto_off(profile_names)
+
+
+def _auto_on(profile_names=None, chatgpt_model=DEFAULT_CHATGPT_MODEL):
     all_profiles = {p["name"]: p for p in profiles()}
-    names = profile_names or [n for n, p in all_profiles.items() if p["uses_claude"]]
+    names = profile_names or [n for n, p in all_profiles.items() if p["uses_claude"] or p["uses_chatgpt"]]
     usage()  # know which accounts are signed in before filling the pools
     auto = auto_settings()
     auto["chatgpt_model"] = chatgpt_model
@@ -334,21 +403,15 @@ def auto_on(profile_names=None, chatgpt_model=DEFAULT_CHATGPT_MODEL):
             raise SystemExit(f"Unknown Hermes profile {name!r}")
         if name not in auto["profiles"]:
             auto["profiles"].append(name)
+        auto["opted_out"] = [n for n in auto["opted_out"] if n != name]
         save_auto_settings(auto)
         notes += sync_pool(name)["notes"]
-        if chatgpt_model:
-            if not all_profiles[name]["has_chatgpt"]:
-                notes.append(f"{name}: no ChatGPT login, so no ChatGPT fallback. Add one with "
-                             f"`hermes -p {name} auth add openai-codex`, then turn auto-switch on again.")
-            else:
-                added = _set_fallback(name, chatgpt_model)
-                if added:
-                    auto["added_fallback"][name] = added
+        _ensure_backup(name, all_profiles[name], auto, notes)
         save_auto_settings(auto)
     return {"profiles": names, "notes": notes}
 
 
-def auto_off(profile_names=None):
+def _auto_off(profile_names=None):
     auto = auto_settings()
     names = profile_names or list(auto["profiles"])
     claude = [a for a in load_accounts() if a["kind"] == "claude"]
@@ -368,22 +431,199 @@ def auto_off(profile_names=None):
             _clear_fallback(name, added)
         if name in auto["profiles"]:
             auto["profiles"].remove(name)
+        if name not in auto["opted_out"]:
+            auto["opted_out"].append(name)  # you turned it off: new-agent enrolment leaves it alone
         save_auto_settings(auto)
     return {"profiles": names}
 
 
+@_locked
+def enroll_agents():
+    """Housekeeping for agents: forget deleted ones, put new Claude agents on auto-switch (unless you opted them
+    out), and give auto-switch agents their ChatGPT fallback once they have a ChatGPT login."""
+    auto = auto_settings()
+    profs = {p["name"]: p for p in profiles()}
+    # Forget deleted agents everywhere, so a new agent that reuses a name starts fresh.
+    gone = {n for n in auto["profiles"] + auto["opted_out"] + list(auto["previous_models"]) if n not in profs}
+    if gone:
+        auto["profiles"] = [n for n in auto["profiles"] if n in profs]
+        auto["opted_out"] = [n for n in auto["opted_out"] if n in profs]
+        for n in gone:
+            auto["added_fallback"].pop(n, None)
+            auto["previous_models"].pop(n, None)
+        save_auto_settings(auto)
+    if auto["known_agents"] is None:
+        auto["known_agents"] = sorted(profs)
+        save_auto_settings(auto)
+    known = set(auto["known_agents"])
+    if auto["new_agents"]:
+        # Any Claude agent you have not opted out; ChatGPT agents only when they are new.
+        new = [n for n, p in profs.items() if (p["uses_claude"] or (p["uses_chatgpt"] and n not in known))
+               and n not in auto["profiles"] and n not in auto["opted_out"]]
+        if new:
+            print(f"auto-switch: enrolling new agent(s) {', '.join(new)}", flush=True)
+            auto_on(new, auto["chatgpt_model"])
+            auto = auto_settings()
+    profs = {p["name"]: p for p in profiles()}
+    for n in auto["profiles"]:
+        if n in profs:
+            _ensure_backup(n, profs[n], auto, [])  # e.g. a ChatGPT login added since
+    auto["known_agents"] = sorted(profs)
+    save_auto_settings(auto)
+
+
 def background_sync():
-    """While auto-switch is on: pick up newly signed-in accounts and reopened limits."""
+    """Every minute: enrol new agents, pick up newly signed-in accounts and reopened limits."""
     while True:
-        time.sleep(SYNC_EVERY)
         try:
+            enroll_agents()
             names = auto_settings()["profiles"]
             if names:
                 usage()
                 for name in names:
                     sync_pool(name)
-        except Exception as exc:  # keep the loop alive; report on the next state read
+        except Exception as exc:  # keep the loop alive
             print(f"auto-switch sync failed: {type(exc).__name__}: {exc}", flush=True)
+        time.sleep(SYNC_EVERY)
+
+
+# ---------------------------------------------------------------- agents (Hermes profiles)
+AGENT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+CLAUDE_MODEL_FALLBACK = {"default": "claude-opus-5-5[1m]", "provider": PLUGIN, "base_url": f"process://{PLUGIN}"}
+
+
+def _model_block(name):
+    cfg = yaml.safe_load((profile_home(name) / "config.yaml").read_text()) or {}
+    return dict(cfg.get("model") or {})
+
+
+def set_agent_auto(name, enabled):
+    with _sync_lock:
+        return _set_agent_auto(name, enabled)
+
+
+def _set_agent_auto(name, enabled):
+    if name not in {p["name"] for p in profiles()}:
+        raise SystemExit(f"Unknown agent {name!r}")
+    auto = auto_settings()
+    if enabled:
+        auto["opted_out"] = [n for n in auto["opted_out"] if n != name]
+        save_auto_settings(auto)
+        return auto_on([name], auto["chatgpt_model"])
+    if name not in auto["opted_out"]:
+        auto["opted_out"].append(name)
+    save_auto_settings(auto)
+    return auto_off([name])
+
+
+CHATGPT_MODEL_FALLBACK = {"provider": "openai-codex", "base_url": "https://chatgpt.com/backend-api/codex",
+                          "api_mode": "codex_responses"}
+
+
+@_locked
+def move_agent(name, target):
+    """Point an agent at the Claude or ChatGPT subscription, copying the model block your other agents on it use.
+    The model it had first is kept for “Undo move”. Auto-switch agents get the other subscription as backup."""
+    if target not in ("claude", "chatgpt"):
+        raise SystemExit("target is claude or chatgpt")
+    profs = {p["name"]: p for p in profiles()}
+    if name not in profs:
+        raise SystemExit(f"Unknown agent {name!r}")
+    prof = profs[name]
+    if prof["uses_claude" if target == "claude" else "uses_chatgpt"]:
+        return {"agent": name, "already": True, "notes": []}
+    auto = auto_settings()
+    if target == "claude":
+        source = next((n for n, p in profs.items() if p["uses_claude"]), None)
+        block = _model_block(source) if source else dict(CLAUDE_MODEL_FALLBACK)
+    else:
+        source = next((n for n, p in profs.items() if p["uses_chatgpt"]), None)
+        block = _model_block(source) if source else dict(CHATGPT_MODEL_FALLBACK, default=auto["chatgpt_model"] or DEFAULT_CHATGPT_MODEL)
+    if name not in auto["previous_models"]:  # undo goes back to the original, not the last hop
+        auto["previous_models"][name] = _model_block(name)
+        save_auto_settings(auto)
+    for key in ("provider", "default", "base_url", "api_mode"):
+        if block.get(key):
+            hermes_config_set(name, f"model.{key}", str(block[key]))
+        else:
+            hermes(name, "config", "unset", f"model.{key}", check=False)
+    claude = [a for a in load_accounts() if a["kind"] == "claude"]
+    if claude and not prof["pooled_logins"]:
+        hermes_config_set(name, SETTING, claude[0]["config_dir"])
+    notes = []
+    if target == "chatgpt" and not prof["has_chatgpt"]:
+        chatgpt_signin(name)
+        notes.append(f"{name} has no ChatGPT login yet: finish the sign-in in the Terminal window that opened.")
+    auto = auto_settings()
+    if name in auto["profiles"]:
+        _ensure_backup(name, {p["name"]: p for p in profiles()}[name], auto, notes)
+        save_auto_settings(auto)
+    elif auto["new_agents"] and name not in auto["opted_out"]:
+        notes += _auto_on([name], auto["chatgpt_model"])["notes"]
+    return {"agent": name, "model": block.get("default"), "notes": notes}
+
+
+def move_to_claude(name):
+    return move_agent(name, "claude")
+
+
+@_locked
+def restore_model(name):
+    """Undo "Move to Claude": put back the model the agent had before, and take it off auto-switch."""
+    auto = auto_settings()
+    old = auto["previous_models"].get(name)
+    if not old:
+        raise SystemExit(f"No earlier model saved for {name!r}")
+    if name in auto["profiles"]:
+        auto_off([name])
+        auto = auto_settings()
+    for key in ("provider", "default", "base_url", "api_mode"):
+        if old.get(key):
+            hermes_config_set(name, f"model.{key}", str(old[key]))
+        else:
+            hermes(name, "config", "unset", f"model.{key}", check=False)
+    auto["previous_models"].pop(name, None)
+    auto["opted_out"] = [n for n in auto["opted_out"] if n != name]
+    save_auto_settings(auto)
+    return {"agent": name, "model": old.get("default")}
+
+
+@_locked
+def create_agent(name, clone_from=None):
+    """`hermes profile create` (copying config, SOUL and skills from another agent); Claude agents join auto-switch."""
+    name = (name or "").strip().lower()
+    if not AGENT_NAME.match(name):
+        raise SystemExit("Agent names are lowercase letters, digits, - or _ (e.g. research-bot).")
+    profs = {p["name"]: p for p in profiles()}
+    if name in profs:
+        raise SystemExit(f"An agent named {name!r} already exists.")
+    args = ["profile", "create", name]
+    if clone_from:
+        if clone_from not in profs:
+            raise SystemExit(f"Unknown agent {clone_from!r}")
+        args += ["--clone-from", clone_from]
+    res = subprocess.run([HERMES_BIN, *args], capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+    if res.returncode != 0:
+        raise RuntimeError(f"hermes profile create failed: {(res.stdout + res.stderr).strip()[-300:]}")
+    result = {"agent": name, "notes": [], "auto": False}
+    auto = auto_settings()
+    if {p["name"]: p for p in profiles()}.get(name, {}).get("uses_claude") and auto["new_agents"]:
+        result["notes"] = auto_on([name], auto["chatgpt_model"])["notes"]
+        result["auto"] = True
+    return result
+
+
+def chatgpt_signin(name):
+    """Open Terminal on `hermes -p <agent> auth add openai-codex`; the next sync adds the ChatGPT fallback."""
+    open_terminal(f"{shlex.quote(HERMES_BIN)} -p {shlex.quote(name)} auth add openai-codex")
+    return {"agent": name}
+
+
+def set_new_agents(enabled):
+    auto = auto_settings()
+    auto["new_agents"] = bool(enabled)
+    save_auto_settings(auto)
+    return {"new_agents": auto["new_agents"]}
 
 
 # ---------------------------------------------------------------- usage probes
@@ -440,11 +680,10 @@ def state(force=False, only=None):
                 elif _norm(p["claude_config_dir"]) == mine:
                     row["active_in"].append(p["name"])
         rows.append(row)
-    for p in profs:  # every Claude login benched: Hermes is on its fallback chain
-        p["exhausted"] = bool(p["pooled_logins"]) and not any(r["current"] for r in p["pool"])
     auto = auto_settings()
     return {"accounts": rows, "profiles": profs, "generated_at": time.time(),
-            "auto": {"profiles": auto["profiles"], "chatgpt_model": auto["chatgpt_model"]}}
+            "auto": {"profiles": auto["profiles"], "chatgpt_model": auto["chatgpt_model"],
+                     "new_agents": auto["new_agents"]}}
 
 
 # ---------------------------------------------------------------- add / sign in
@@ -512,6 +751,33 @@ def rename_account(key, label):
     return acct
 
 
+# ---------------------------------------------------------------- limit resets
+CLAUDE_USAGE_URL = "https://claude.ai/settings/usage"
+
+
+def redeem_reset(account_key, force=False):
+    """Spend one banked limit reset. ChatGPT: Hermes' own redeemer (it refuses, unless forced, while no window is
+    used up: a reset restores the whole 5-hour + weekly allowance). Claude: neither Claude Code nor Hermes can
+    redeem one, so this hands back Claude's usage page."""
+    acct = find_account(account_key)
+    if acct["kind"] == "claude":
+        return {"status": "open", "url": CLAUDE_USAGE_URL,
+                "message": "Claude resets are redeemed on claude.ai. Opening your usage settings."}
+    res = subprocess.run([PY, "-I", str(HERE / "probe.py"), "redeem", os.path.expanduser(acct["source"])]
+                         + (["force"] if force else []), capture_output=True, text=True, timeout=60)
+    try:
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+    except Exception:
+        out = {"status": "unavailable", "message": "The reset request failed"}
+    if out.get("redeemed"):
+        # Hermes may have benched this ChatGPT login on its limit: put it back in every agent's rotation now.
+        for p in profiles():
+            if p["has_chatgpt"]:
+                hermes(p["name"], "auth", "reset", "openai-codex", check=False)
+        usage(force=True, only=acct["id"])
+    return out
+
+
 # ---------------------------------------------------------------- HTTP server
 class Handler(BaseHTTPRequestHandler):
     server_version = "aiu/1"
@@ -568,6 +834,22 @@ class Handler(BaseHTTPRequestHandler):
                 for name in auto_settings()["profiles"]:
                     sync_pool(name)
                 result = {"ok": True}
+            elif path == "/api/agent/auto":
+                result = set_agent_auto(body["agent"], bool(body.get("enabled")))
+            elif path == "/api/agent/claude":
+                result = move_agent(body["agent"], "claude")
+            elif path == "/api/agent/move":
+                result = move_agent(body["agent"], body["to"])
+            elif path == "/api/reset":
+                result = redeem_reset(body["account"], bool(body.get("force")))
+            elif path == "/api/agent/restore":
+                result = restore_model(body["agent"])
+            elif path == "/api/agent/create":
+                result = create_agent(body["agent"], body.get("clone_from") or None)
+            elif path == "/api/agent/chatgpt":
+                result = chatgpt_signin(body["agent"])
+            elif path == "/api/settings":
+                result = set_new_agents(body.get("new_agents"))
             elif path == "/api/auto":
                 names = body.get("profiles") or None
                 if body.get("enabled"):
@@ -634,6 +916,25 @@ def cli_list(force):
             print(f"  {p['name']:<20} {p['claude_config_dir']}{warn}")
 
 
+def cli_agents():
+    auto = auto_settings()
+    print(f"New Claude/ChatGPT agents join auto-switch: {'yes' if auto['new_agents'] else 'no'}\n")
+    for p in profiles():
+        if p["uses_claude"]:
+            cur = next((r["label"] for r in p["pool"] if r["current"]), None)
+            what = ("ALL CLAUDE AT LIMIT → fallback" if p["exhausted"] else f"on {cur}") if p["auto"] else f"on {p['claude_config_dir']}"
+            gpt = "ChatGPT backup ✓" if any(e.get("provider") == "openai-codex" for e in p["fallback"]) else \
+                ("no ChatGPT backup (aiu agent login " + p["name"] + ")")
+            mode = "auto-switch ON " if p["auto"] else "auto-switch off"
+            print(f"  {p['name']:<22} Claude  {mode}  {what}  · {gpt}")
+        elif p["uses_chatgpt"]:
+            claude_b = any(e.get("provider") == PLUGIN for e in p["fallback"])
+            mode = "auto-switch ON " if p["auto"] else "auto-switch off"
+            print(f"  {p['name']:<22} ChatGPT {mode}  {p['model']}  · {'Claude backup ✓' if claude_b else 'no Claude backup'}")
+        else:
+            print(f"  {p['name']:<22} {p['provider'] or '?'} · {p['model'][-40:]}   (aiu agent claude|chatgpt {p['name']})")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="aiu", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -645,6 +946,12 @@ def main():
     s = sub.add_parser("signin"); s.add_argument("account")
     s = sub.add_parser("remove"); s.add_argument("account")
     s = sub.add_parser("json")
+    sub.add_parser("agents")
+    s = sub.add_parser("reset"); s.add_argument("account"); s.add_argument("--force", action="store_true")
+    s = sub.add_parser("agent"); s.add_argument("action", choices=["new", "claude", "chatgpt", "restore", "auto", "login"])
+    s.add_argument("name"); s.add_argument("value", nargs="?", choices=["on", "off"])
+    s.add_argument("--from", dest="clone_from")
+    s = sub.add_parser("new-agents"); s.add_argument("value", choices=["on", "off"])
     s = sub.add_parser("auto"); s.add_argument("mode", choices=["on", "off", "status"])
     s.add_argument("-p", "--profile", action="append")
     s.add_argument("--chatgpt-model", default=DEFAULT_CHATGPT_MODEL)
@@ -654,6 +961,40 @@ def main():
         serve(args.port)
     elif args.cmd == "list":
         cli_list(force=not args.cached)
+    elif args.cmd == "reset":
+        out = redeem_reset(args.account, args.force)
+        print(out.get("message") or out.get("status"))
+        if out.get("status") == "open":
+            subprocess.run(["open", out["url"]])
+    elif args.cmd == "agents":
+        cli_agents()
+    elif args.cmd == "new-agents":
+        set_new_agents(args.value == "on")
+        print(f"New Claude agents {'join' if args.value == 'on' else 'do not join'} auto-switch automatically.")
+    elif args.cmd == "agent":
+        if args.action == "new":
+            r = create_agent(args.name, args.clone_from)
+            print(f"Created agent {r['agent']}" + (f" (copied from {args.clone_from})" if args.clone_from else "") + ".")
+        elif args.action in ("claude", "chatgpt"):
+            r = move_agent(args.name, args.action)
+            what = "Claude" if args.action == "claude" else "ChatGPT"
+            print(f"{args.name} is already on {what}." if r.get("already") else f"{args.name} now runs on {what} ({r['model']}).")
+        elif args.action == "restore":
+            r = restore_model(args.name)
+            print(f"{args.name} is back on {r['model']}.")
+        elif args.action == "auto":
+            if not args.value:
+                raise SystemExit("aiu agent auto <name> on|off")
+            r = set_agent_auto(args.name, args.value == "on")
+            print(f"Auto-switch {args.value} for {args.name}.")
+        elif args.action == "login":
+            chatgpt_signin(args.name)
+            print("Finish the ChatGPT sign-in in Terminal; the backup is added within a minute (or run `aiu agents`).")
+        for n in (r or {}).get("notes", []) if args.action != "login" else []:
+            print("⚠ " + n)
+        if args.action != "login":
+            enroll_agents()
+            cli_agents()
     elif args.cmd == "auto":
         if args.mode == "on":
             r = auto_on(args.profile, None if args.no_chatgpt else args.chatgpt_model)

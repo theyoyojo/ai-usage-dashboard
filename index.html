@@ -68,6 +68,20 @@
   .switch input:checked + i::after { transform: translateX(16px); }
   .badge.queue { color: var(--fg); }
   .badge.paused { color: var(--warn); border-color: var(--warn); }
+  .agents { display: grid; gap: 6px; }
+  .agent { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; }
+  .agent.other { opacity: .85; }
+  .agent-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  .agent-status { color: var(--muted); font-size: 12px; }
+  .agent-status b { color: var(--fg); font-weight: 600; }
+  .tag { font-size: 10.5px; font-weight: 600; border-radius: 5px; padding: 1px 6px; color: #fff; }
+  .tag.claude { background: var(--accent); } .tag.gpt { background: var(--gpt); }
+  .agent-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .agent-actions button { font-size: 12px; padding: 4px 9px; }
+  .autobar .spacer { flex: 1; }
+  .newagents { display: flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+  html.panel .agent { padding: 7px 10px; gap: 10px; background: color-mix(in srgb, var(--card) 78%, transparent); }
+  html.panel .autobar { background: color-mix(in srgb, var(--card) 78%, transparent); }
   .banner { background: color-mix(in srgb, var(--warn) 14%, transparent); border: 1px solid var(--warn); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; font-size: 13px; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--card2); border: 1px solid var(--border); padding: 10px 16px; border-radius: 10px; box-shadow: 0 8px 30px #0006; max-width: 640px; font-size: 13px; z-index: 9; }
   .toast.bad { border-color: var(--bad); }
@@ -107,10 +121,10 @@
 </header>
 <main>
   <div class="summary" id="summary"></div>
-  <h2>Hermes profiles that switch together</h2>
+  <h2>Agents</h2>
   <div id="banner"></div>
   <div class="autobar" id="autobar"></div>
-  <div class="profiles" id="profiles"></div>
+  <div class="agents" id="agents"></div>
   <h2>Claude</h2>
   <div class="grid" id="claude"></div>
   <h2>ChatGPT</h2>
@@ -129,6 +143,18 @@
   </form>
 </dialog>
 
+<dialog id="agentDlg">
+  <form method="dialog" id="agentForm">
+    <h3 style="margin-top:0">New agent</h3>
+    <label>Name</label>
+    <input name="name" placeholder="e.g. research" pattern="[a-z0-9][a-z0-9_-]*" required autocomplete="off">
+    <label>Copy settings, personality and skills from</label>
+    <select name="clone_from"></select>
+    <p>Creates a Hermes agent (<code>hermes profile create</code>). If it runs on Claude it joins auto-switch with all your Claude accounts. Logins and chat history are not copied.</p>
+    <div class="actions"><button value="cancel" formnovalidate class="ghost">Cancel</button><button class="primary" value="ok">Create agent</button></div>
+  </form>
+</dialog>
+
 <script>
 const IN_PANEL = new URLSearchParams(location.search).has("panel");
 if (IN_PANEL) {
@@ -138,7 +164,6 @@ if (IN_PANEL) {
 const native = msg => { try { window.webkit.messageHandlers.aiu.postMessage(msg); } catch (_) {} };
 const $ = (s, el = document) => el.querySelector(s);
 let S = null, busy = false;
-const selectedProfiles = new Set(JSON.parse(localStorage.getItem("aiu.profiles") || "null") || []);
 
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-AIU": "1" }, body: JSON.stringify(body) });
@@ -166,43 +191,50 @@ function headroom(u) {
   return 100 - Math.max(0, ...acct);
 }
 
+function agentRow(p) {
+  const gptBackup = p.fallback.some(e => e.provider === "openai-codex");
+  const claudeBackup = p.fallback.some(e => e.provider === "claude-subscription-directsdk-experimental");
+  const cur = (p.pool.find(r => r.current) || {}).label;
+  const nClaude = S.accounts.filter(a => a.kind === "claude").length;
+  let status, actions = "";
+  if (p.uses_claude) {
+    status = `<span class="tag claude">Claude</span> ` + (p.auto
+      ? (p.exhausted ? `<span style="color:var(--warn)">All Claude accounts at limit → ChatGPT</span>` : `On <b>${esc(cur || "—")}</b> · ${p.pooled_logins} in rotation`)
+      : `On <b>${esc(p.claude_config_dir)}</b> only`);
+    if (p.auto) status += gptBackup ? ` · <span title="${esc(p.fallback.map(e => e.model).join(", "))}">then ChatGPT ✓</span>` : ` · <span style="color:var(--warn)">no ChatGPT backup</span>`;
+    if (p.auto && !gptBackup) actions += `<button data-agent-gpt="${esc(p.name)}" title="Sign this agent in to ChatGPT so it can fall back to it">Add ChatGPT backup</button>`;
+    actions += `<button class="ghost" data-agent-move="${esc(p.name)}" data-to="chatgpt" title="Run this agent on ChatGPT instead">→ ChatGPT</button>`;
+  } else if (p.uses_chatgpt) {
+    status = `<span class="tag gpt">ChatGPT</span> On <b>${esc(p.model)}</b>` + (!p.has_chatgpt ? ` · <span style="color:var(--bad)">not signed in</span>` : "");
+    if (p.auto) status += claudeBackup ? ` · then Claude ✓ (${p.pooled_logins || nClaude} accounts)` : ` · <span style="color:var(--warn)">no Claude backup</span>`;
+    if (!p.has_chatgpt) actions += `<button data-agent-gpt="${esc(p.name)}">Sign in to ChatGPT</button>`;
+    actions += `<button class="ghost" data-agent-move="${esc(p.name)}" data-to="claude" title="Run this agent on Claude instead">→ Claude</button>`;
+  } else {
+    status = `<span class="muted">${esc(p.provider || "?")} · ${esc(String(p.model).split("/").pop())}</span>`;
+    actions += `<button class="primary" data-agent-move="${esc(p.name)}" data-to="claude">Move to Claude</button>`
+             + `<button data-agent-move="${esc(p.name)}" data-to="chatgpt">Move to ChatGPT</button>`;
+  }
+  if (p.can_restore) actions += `<button class="ghost" data-agent-restore="${esc(p.name)}" title="Put back the model it had before">Undo move</button>`;
+  const toggle = (p.uses_claude || p.uses_chatgpt)
+    ? `<label class="switch" title="Auto-switch for ${esc(p.name)}"><input type="checkbox" data-agent-auto="${esc(p.name)}" ${p.auto ? "checked" : ""}><i></i></label>`
+    : `<span style="width:36px;flex:none"></span>`;
+  return `<div class="agent ${p.uses_claude || p.uses_chatgpt ? "" : "other"}">${toggle}
+    <div class="agent-main"><b>${esc(p.name)}</b><span class="agent-status">${status}</span></div>
+    <div class="agent-actions">${actions}</div></div>`;
+}
+
 function render() {
-  const claudeProfiles = S.profiles.filter(p => p.uses_claude);
-  if (!selectedProfiles.size) claudeProfiles.forEach(p => selectedProfiles.add(p.name));
-  $("#profiles").innerHTML = claudeProfiles.map(p => `
-    <label title="${esc(p.model)}"><input type="checkbox" data-prof="${esc(p.name)}" ${selectedProfiles.has(p.name) ? "checked" : ""}>
-    ${esc(p.name)} <small>${p.auto ? (p.exhausted ? "→ all Claude at limit" : "→ " + esc((p.pool.find(r => r.current) || {}).label || "")) + ` · ${p.pooled_logins} in rotation` : "→ " + esc(p.claude_config_dir)}</small>${!p.auto && p.pooled_logins ? ` <small style="color:var(--warn)">⚠ pool overrides</small>` : ""}</label>`).join("")
-    || `<span class="sub">No Hermes profile is on the Claude subscription provider.</span>`;
-  // Auto-switch toggle: on when every ticked profile has it on.
-  const ticked = claudeProfiles.filter(p => selectedProfiles.has(p.name));
-  const autoOn = ticked.length > 0 && ticked.every(p => p.auto);
-  const fb = [...new Set(ticked.filter(p => p.auto).flatMap(p => p.fallback.map(e => e.model)))];
-  const noGpt = ticked.filter(p => p.auto && !p.fallback.some(e => e.provider === "openai-codex")).map(p => p.name);
+  const rank = p => p.uses_claude ? 0 : p.uses_chatgpt ? 1 : 2;
+  const agents = [...S.profiles].sort((a, b) => (rank(a) - rank(b)) || a.name.localeCompare(b.name));
+  const nAuto = agents.filter(p => p.auto).length;
   $("#autobar").innerHTML = `
-    <label class="switch"><input type="checkbox" id="autoToggle" ${autoOn ? "checked" : ""}><i></i></label>
-    <b>Auto-switch</b>
-    <span class="muted">${autoOn
-      ? `When an account hits its 5-hour or weekly limit, Hermes moves to the next one below${fb.length ? `, then to ChatGPT (${esc(fb.join(", "))})` : ""}. “Use first” sets the order.`
-      : "Off: Hermes stays on one Claude account until you switch it."}
-      ${autoOn && noGpt.length ? ` <span style="color:var(--warn)">No ChatGPT fallback on ${esc(noGpt.join(", "))} (no ChatGPT login there).</span>` : ""}</span>`;
-  $("#autoToggle").onchange = async e => {
-    const enabled = e.target.checked, profiles = ticked.map(p => p.name);
-    if (!profiles.length) { e.target.checked = !enabled; return toast("Tick at least one Hermes profile.", true); }
-    $("#autobar .muted").innerHTML = `<span class="spin"></span> ${enabled ? "Adding your Claude accounts to Hermes…" : "Turning off…"}`;
-    try {
-      const r = (await api("/api/auto", { enabled, profiles })).result;
-      toast(enabled ? `Auto-switch on for ${r.profiles.join(", ")}.` : `Auto-switch off. Hermes stays on the account it was using.`);
-      (r.notes || []).forEach(n => toast(n, true));
-      native("changed");
-    } catch (err) { toast(err.message, true); }
-    await load(false);
-  };
-  const out = claudeProfiles.filter(p => p.auto && p.exhausted).map(p => p.name);
+    <span class="muted">Auto-switch moves a Claude agent to the next Claude account when one hits its 5-hour or weekly limit, then to ChatGPT. ChatGPT agents fall back to Claude. <b>${nAuto}</b> of ${agents.filter(p => p.uses_claude || p.uses_chatgpt).length} on.</span>
+    <span class="spacer"></span>
+    <label class="newagents" title="Claude agents created later get auto-switch without you doing anything"><input type="checkbox" id="newAgentsToggle" ${S.auto.new_agents ? "checked" : ""}> New agents join automatically</label>
+    <button class="primary" id="newAgentBtn">+ New agent</button>`;
+  $("#agents").innerHTML = agents.map(agentRow).join("");
+  const out = agents.filter(p => p.auto && p.exhausted).map(p => p.name);
   $("#banner").innerHTML = out.length ? `<div class="banner">⚠ Every Claude account is at its limit for <b>${esc(out.join(", "))}</b>. Hermes is using its fallback (ChatGPT) until the first one resets.</div>` : "";
-  document.querySelectorAll("[data-prof]").forEach(cb => cb.onchange = () => {
-    cb.checked ? selectedProfiles.add(cb.dataset.prof) : selectedProfiles.delete(cb.dataset.prof);
-    localStorage.setItem("aiu.profiles", JSON.stringify([...selectedProfiles]));
-  });
 
   for (const kind of ["claude", "chatgpt"]) {
     const list = S.accounts.filter(a => a.kind === kind);
@@ -228,6 +260,14 @@ function rotationBadge(a) {
   if (x.signed_out) return `<span class="badge bad" title="${esc(prof)}">Signed out · skipped</span>`;
   if (x.benched) return `<span class="badge paused" title="Hermes skips this account until its limit resets">Paused${x.reset_at ? " until " + esc(new Date(x.reset_at * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })) : ""}</span>`;
   return `<span class="badge queue" title="Order Hermes moves through when an account hits its limit">#${x.position} of ${x.of}</span>`;
+}
+function resetButton(a, u) {
+  if (a.kind === "chatgpt") {
+    const n = u.resets_available || 0;
+    return n ? `<button data-reset="${esc(a.id)}" title="Restores the full 5-hour and weekly limits">Use reset (${n} left)</button>` : "";
+  }
+  const maxed = (u.windows || []).some(w => w.scope !== "model" && (w.percent || 0) >= 100);
+  return maxed ? `<button data-reset="${esc(a.id)}" title="Claude resets are redeemed on claude.ai">Use reset ↗</button>` : "";
 }
 function useButton(a, active, u) {
   const inAuto = Object.keys(a.rotation || {}).length > 0;
@@ -261,6 +301,7 @@ function card(a) {
     ${(u.details || []).length ? `<div class="details">${u.details.map(d => `<span>${esc(d)}</span>`).join("")}</div>` : ""}
     <div class="actions">
       ${a.kind === "claude" ? useButton(a, active, u) : ""}
+      ${resetButton(a, u)}
       ${!u.signed_in ? `<button data-signin="${esc(a.id)}">Sign in</button>` : ""}
       <button class="ghost" data-refresh="${esc(a.id)}">↻</button>
       <button class="ghost" data-remove="${esc(a.id)}" title="Remove from dashboard">✕</button>
@@ -270,17 +311,70 @@ function card(a) {
 
 function wire() {
   document.querySelectorAll("[data-use]").forEach(b => b.onclick = async () => {
-    const profiles = [...selectedProfiles];
-    if (!profiles.length) return toast("Tick at least one Hermes profile above.", true);
     b.disabled = true; b.innerHTML = `<span class="spin"></span>`;
     try {
-      const r = (await api("/api/use", { account: b.dataset.use, profiles })).result;
+      const r = (await api("/api/use", { account: b.dataset.use })).result;  // every Claude agent
       toast(`${r.profiles.join(", ")} now use ${r.account}. Applies on the next message.`);
       (r.warnings || []).forEach(w => toast(w, true));
       native("changed");
       await load(false);
     } catch (e) { toast(e.message, true); b.disabled = false; }
   });
+  const agentCall = async (el, path, body, done) => {
+    el.disabled = true;
+    const was = el.innerHTML; if (el.tagName === "BUTTON") el.innerHTML = `<span class="spin"></span>`;
+    try {
+      const r = (await api(path, body)).result || {};
+      if (done) toast(done(r));
+      (r.notes || []).forEach(n => toast(n, true));
+      native("changed");
+    } catch (e) { toast(e.message, true); }
+    el.innerHTML = was; await load(false);
+  };
+  document.querySelectorAll("[data-agent-auto]").forEach(cb => cb.onchange = () => {
+    const agent = cb.dataset.agentAuto, enabled = cb.checked;
+    agentCall(cb, "/api/agent/auto", { agent, enabled }, () => enabled
+      ? `Auto-switch on for ${agent}.` : `Auto-switch off for ${agent}. It stays on the account it was using.`);
+  });
+  document.querySelectorAll("[data-agent-move]").forEach(b => b.onclick = () => {
+    const agent = b.dataset.agentMove, to = b.dataset.to, what = to === "claude" ? "Claude" : "ChatGPT";
+    if (!confirm(`Run ${agent} on ${what}? Its current model is saved so “Undo move” can put it back.`)) return;
+    agentCall(b, "/api/agent/move", { agent, to }, r => r.already ? `${agent} is already on ${what}.` : `${agent} now runs on ${what} (${r.model}).`);
+  });
+  document.querySelectorAll("[data-reset]").forEach(b => b.onclick = async () => {
+    const a = S.accounts.find(x => x.id === b.dataset.reset);
+    const call = force => api("/api/reset", { account: a.id, force }).then(j => j.result);
+    b.disabled = true;
+    try {
+      let r = await call(false);
+      if (r.status === "open") { window.open(r.url, "_blank"); toast(r.message); }
+      else if (r.status === "not_exhausted") {
+        if (confirm(r.message.replace("Use `/usage reset --force` to redeem anyway.", "") + "\n\nUse it anyway?")) r = await call(true);
+        else r = null;
+      }
+      if (r && r.status !== "open") toast(r.message, !r.redeemed);
+      native("changed");
+    } catch (e) { toast(e.message, true); }
+    await load(false);
+  });
+  document.querySelectorAll("[data-agent-restore]").forEach(b => b.onclick = () => {
+    const agent = b.dataset.agentRestore;
+    agentCall(b, "/api/agent/restore", { agent }, r => `${agent} is back on ${r.model}.`);
+  });
+  document.querySelectorAll("[data-agent-gpt]").forEach(b => b.onclick = () => {
+    const agent = b.dataset.agentGpt;
+    agentCall(b, "/api/agent/chatgpt", { agent }, () => `Finish the ChatGPT sign-in in Terminal. The backup is added within a minute.`);
+  });
+  const na = $("#newAgentsToggle");
+  if (na) na.onchange = () => agentCall(na, "/api/settings", { new_agents: na.checked },
+    r => r.new_agents ? "New Claude agents will join auto-switch automatically." : "New agents will not join auto-switch by themselves.");
+  const nb = $("#newAgentBtn");
+  if (nb) nb.onclick = () => {
+    const f = $("#agentForm"); f.reset();
+    f.clone_from.innerHTML = `<option value="">Nothing (blank agent)</option>` + S.profiles.map(p =>
+      `<option value="${esc(p.name)}" ${p.name === "developer" ? "selected" : ""}>${esc(p.name)}${p.uses_claude ? " (Claude)" : ""}</option>`).join("");
+    $("#agentDlg").showModal();
+  };
   document.querySelectorAll("[data-signin]").forEach(b => b.onclick = async () => {
     try { await api("/api/signin", { account: b.dataset.signin }); toast("Finish signing in in Terminal, then refresh."); } catch (e) { toast(e.message, true); }
   });
@@ -307,6 +401,18 @@ function openAdd(kind) {
   $("#addDlg").showModal();
 }
 $("#addBtn").onclick = () => openAdd();
+$("#agentDlg").addEventListener("close", async () => {
+  if ($("#agentDlg").returnValue !== "ok") return;
+  const f = $("#agentForm"), agent = f.name.value.trim().toLowerCase();
+  toast(`Creating ${agent}…`);
+  try {
+    const r = (await api("/api/agent/create", { agent, clone_from: f.clone_from.value })).result;
+    toast(`Created ${r.agent}.` + (r.auto ? " It's on auto-switch across your Claude accounts." : ""));
+    (r.notes || []).forEach(n => toast(n, true));
+    native("changed");
+  } catch (e) { toast(e.message, true); }
+  await load(false);
+});
 $("#addDlg").addEventListener("close", async () => {
   if ($("#addDlg").returnValue !== "ok") return;
   const f = $("#addForm");
