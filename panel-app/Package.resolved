@@ -1,0 +1,14 @@
+{
+  "pins" : [
+    {
+      "identity" : "panel-kit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/beamshyft/panel-kit",
+      "state" : {
+        "revision" : "4f92e768b647dd345ae5fce9c1de650002cf7b3d",
+        "version" : "1.0.0"
+      }
+    }
+  ],
+  "version" : 2
+}

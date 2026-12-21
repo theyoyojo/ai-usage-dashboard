@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Usage</title>
+<style>
+  :root {
+    --bg: #0e1014; --card: #161a21; --card2: #1c212a; --border: #262c37; --fg: #e7eaf0; --muted: #8b93a3;
+    --accent: #d97757; --gpt: #10a37f; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --radius: 14px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f5f6f8; --card: #fff; --card2: #f0f2f5; --border: #e2e5ea; --fg: #1a1d23; --muted: #69707d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 18px 24px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--bg); z-index: 2; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+  header .meta { color: var(--muted); font-size: 12px; }
+  header .spacer { flex: 1; }
+  button { font: inherit; border: 1px solid var(--border); background: var(--card2); color: var(--fg); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.ghost { background: transparent; }
+  button:disabled { opacity: .5; cursor: default; }
+  main { padding: 20px 24px 40px; max-width: 1280px; }
+  .summary { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  .pill { background: var(--card); border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; font-size: 13px; }
+  .pill b { font-weight: 650; }
+  .pill.claude b { color: var(--accent); }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 22px 0 10px; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; display: flex; flex-direction: column; gap: 12px; position: relative; }
+  .card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .card.chatgpt.active { border-color: var(--gpt); }
+  .top { display: flex; align-items: flex-start; gap: 10px; }
+  .logo { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; font-weight: 700; color: #fff; flex: none; font-size: 13px; }
+  .logo.claude { background: var(--accent); } .logo.chatgpt { background: var(--gpt); }
+  .name { font-weight: 650; font-size: 15px; cursor: text; }
+  .sub { color: var(--muted); font-size: 12px; word-break: break-all; }
+  .badge { font-size: 11px; border-radius: 999px; padding: 2px 8px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+  .badge.inuse { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .badge.bad { color: var(--bad); border-color: var(--bad); }
+  .win { display: grid; gap: 4px; }
+  .win .row { display: flex; justify-content: space-between; font-size: 12.5px; }
+  .win .row span:last-child { color: var(--muted); }
+  .bar { height: 8px; background: var(--card2); border-radius: 99px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; border-radius: 99px; background: var(--ok); transition: width .4s; }
+  .bar > i.mid { background: var(--warn); } .bar > i.hi { background: var(--bad); }
+  .win.model .row { font-size: 12px; color: var(--muted); }
+  .details { color: var(--muted); font-size: 12px; display: grid; gap: 2px; }
+  .err { color: var(--bad); font-size: 12.5px; background: color-mix(in srgb, var(--bad) 10%, transparent); padding: 8px 10px; border-radius: 8px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
+  .actions button { font-size: 12.5px; padding: 5px 10px; }
+  .menu { margin-left: auto; }
+  .add { border: 1px dashed var(--border); background: transparent; display: grid; place-items: center; min-height: 160px; color: var(--muted); cursor: pointer; }
+  .add:hover { border-color: var(--muted); color: var(--fg); }
+  .profiles { display: flex; gap: 8px; flex-wrap: wrap; }
+  .profiles label { display: flex; gap: 6px; align-items: center; background: var(--card); border: 1px solid var(--border); padding: 6px 10px; border-radius: 8px; font-size: 13px; cursor: pointer; }
+  .profiles label small { color: var(--muted); }
+  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--card2); border: 1px solid var(--border); padding: 10px 16px; border-radius: 10px; box-shadow: 0 8px 30px #0006; max-width: 640px; font-size: 13px; z-index: 9; }
+  .toast.bad { border-color: var(--bad); }
+  dialog { background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; width: min(420px, 92vw); }
+  dialog::backdrop { background: #0008; }
+  dialog input, dialog select { width: 100%; font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card2); color: var(--fg); margin: 4px 0 12px; }
+  dialog p { color: var(--muted); font-size: 12.5px; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--muted); border-top-color: transparent; border-radius: 50%; animation: s 0.8s linear infinite; vertical-align: -2px; }
+  @keyframes s { to { transform: rotate(360deg); } }
+
+  /* Quick panel (PanelKit app): transparent over the native vibrancy, one column, tighter. */
+  html.panel, html.panel body { background: transparent; }
+  html.panel body { font-size: 13px; }
+  html.panel header { position: static; background: transparent; border: 0; padding: 4px 14px 8px; gap: 8px; }
+  html.panel header h1 { font-size: 15px; }
+  html.panel header button { padding: 4px 9px; font-size: 12px; }
+  html.panel .panel-only { display: inline-block; }
+  html.panel main { padding: 0 14px 16px; }
+  html.panel .summary { margin-bottom: 4px; gap: 6px; }
+  html.panel .pill { padding: 4px 10px; font-size: 12px; }
+  html.panel h2 { margin: 14px 0 6px; font-size: 11px; }
+  html.panel .grid { grid-template-columns: 1fr; gap: 10px; }
+  html.panel .card { padding: 12px; gap: 8px; background: color-mix(in srgb, var(--card) 78%, transparent); }
+  html.panel .add { min-height: 40px; }
+  html.panel .profiles label { padding: 4px 8px; font-size: 12px; background: color-mix(in srgb, var(--card) 78%, transparent); }
+  .panel-only { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AI Usage</h1>
+  <span class="meta" id="updated">loading…</span>
+  <span class="spacer"></span>
+  <button id="refresh">↻ Refresh</button>
+  <button class="ghost panel-only" id="fullBtn" title="Open the full dashboard in your browser">⤢</button>
+  <button class="primary" id="addBtn">+ Add account</button>
+</header>
+<main>
+  <div class="summary" id="summary"></div>
+  <h2>Hermes profiles that switch together</h2>
+  <div class="profiles" id="profiles"></div>
+  <h2>Claude</h2>
+  <div class="grid" id="claude"></div>
+  <h2>ChatGPT</h2>
+  <div class="grid" id="chatgpt"></div>
+</main>
+
+<dialog id="addDlg">
+  <form method="dialog" id="addForm">
+    <h3 style="margin-top:0">Add an account</h3>
+    <label>Type</label>
+    <select name="kind"><option value="claude">Claude</option><option value="chatgpt">ChatGPT</option></select>
+    <label>Label</label>
+    <input name="label" placeholder="e.g. Claude – work" required>
+    <p>A Terminal window opens to sign in (Claude: <code>claude auth login</code>, ChatGPT: <code>codex login</code>) into a separate login folder, so your existing logins are not touched. Come back and hit Refresh when done.</p>
+    <div class="actions"><button value="cancel" formnovalidate class="ghost">Cancel</button><button class="primary" value="ok">Add &amp; sign in</button></div>
+  </form>
+</dialog>
+
+<script>
+const IN_PANEL = new URLSearchParams(location.search).has("panel");
+if (IN_PANEL) {
+  document.documentElement.classList.add("panel");
+  addEventListener("DOMContentLoaded", () => { document.getElementById("addBtn").textContent = "+ Add"; document.getElementById("updated").style.display = "none"; });
+}
+const native = msg => { try { window.webkit.messageHandlers.aiu.postMessage(msg); } catch (_) {} };
+const $ = (s, el = document) => el.querySelector(s);
+let S = null, busy = false;
+const selectedProfiles = new Set(JSON.parse(localStorage.getItem("aiu.profiles") || "null") || []);
+
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-AIU": "1" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function toast(msg, bad) {
+  const t = document.createElement("div"); t.className = "toast" + (bad ? " bad" : ""); t.textContent = msg;
+  document.body.appendChild(t); setTimeout(() => t.remove(), bad ? 9000 : 4500);
+}
+function rel(iso) {
+  if (!iso) return "";
+  const ms = new Date(iso) - Date.now();
+  if (ms <= 0) return "resetting";
+  const m = Math.round(ms / 60000), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  const when = new Date(iso).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+  return "resets in " + (d >= 1 ? `${d}d ${h % 24}h` : h >= 1 ? `${h}h ${m % 60}m` : `${m}m`) + ` · ${when}`;
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function cls(p) { return p >= 90 ? "hi" : p >= 70 ? "mid" : ""; }
+function headroom(u) {
+  if (!u || !u.ok) return -1;
+  const acct = (u.windows || []).filter(w => w.scope !== "model").map(w => w.percent || 0);
+  return 100 - Math.max(0, ...acct);
+}
+
+function render() {
+  const claudeProfiles = S.profiles.filter(p => p.uses_claude);
+  if (!selectedProfiles.size) claudeProfiles.forEach(p => selectedProfiles.add(p.name));
+  $("#profiles").innerHTML = claudeProfiles.map(p => `
+    <label title="${esc(p.model)}"><input type="checkbox" data-prof="${esc(p.name)}" ${selectedProfiles.has(p.name) ? "checked" : ""}>
+    ${esc(p.name)} <small>→ ${esc(p.claude_config_dir)}</small>${p.pooled_logins ? ` <small style="color:var(--warn)">⚠ pool overrides</small>` : ""}</label>`).join("")
+    || `<span class="sub">No Hermes profile is on the Claude subscription provider.</span>`;
+  document.querySelectorAll("[data-prof]").forEach(cb => cb.onchange = () => {
+    cb.checked ? selectedProfiles.add(cb.dataset.prof) : selectedProfiles.delete(cb.dataset.prof);
+    localStorage.setItem("aiu.profiles", JSON.stringify([...selectedProfiles]));
+  });
+
+  for (const kind of ["claude", "chatgpt"]) {
+    const list = S.accounts.filter(a => a.kind === kind);
+    $("#" + kind).innerHTML = list.map(card).join("") + `<div class="card add" data-add="${kind}">+ Add ${kind === "claude" ? "Claude" : "ChatGPT"} account</div>`;
+  }
+  // summary: best Claude account by headroom
+  const claude = S.accounts.filter(a => a.kind === "claude");
+  const best = claude.filter(a => headroom(a.usage) >= 0).sort((a, b) => headroom(b.usage) - headroom(a.usage))[0];
+  const inUse = claude.filter(a => (a.active_in || []).length);
+  $("#summary").innerHTML = [
+    `<span class="pill claude">Hermes on: <b>${inUse.map(a => esc(a.label)).join(", ") || "—"}</b></span>`,
+    best ? `<span class="pill">Most headroom: <b>${esc(best.label)}</b> (${Math.round(headroom(best.usage))}% left)</span>` : "",
+    `<span class="pill">${claude.length} Claude · ${S.accounts.length - claude.length} ChatGPT</span>`,
+  ].join("");
+  $("#updated").textContent = "Updated " + new Date(S.generated_at * 1000).toLocaleTimeString();
+  wire();
+}
+
+function card(a) {
+  const u = a.usage || {};
+  const active = (a.active_in || []).length > 0;
+  const wins = (u.windows || []).map(w => `
+    <div class="win ${w.scope === "model" ? "model" : ""}">
+      <div class="row"><span>${esc(w.label)} · <b>${Math.round(w.percent || 0)}%</b></span><span>${esc(rel(w.resets_at))}</span></div>
+      <div class="bar"><i class="${cls(w.percent || 0)}" style="width:${Math.min(100, w.percent || 0)}%"></i></div>
+    </div>`).join("");
+  const where = a.kind === "claude" ? a.config_dir : a.source;
+  return `<div class="card ${a.kind} ${active ? "active" : ""}">
+    <div class="top">
+      <div class="logo ${a.kind}">${a.kind === "claude" ? "C" : "G"}</div>
+      <div style="min-width:0">
+        <div class="name" data-rename="${esc(a.id)}" title="Click to rename">${esc(a.label)}</div>
+        <div class="sub">${esc(u.email || "")}${u.plan ? " · " + esc(u.plan) : ""}</div>
+        <div class="sub">${esc(where)}</div>
+      </div>
+      <div class="menu">${active ? `<span class="badge inuse">Hermes: ${esc(a.active_in.join(", "))}</span>` : a.usage && !u.ok ? `<span class="badge bad">needs attention</span>` : ""}</div>
+    </div>
+    ${!a.usage ? `<div class="sub"><span class="spin"></span> checking…</div>` : ""}
+    ${u.error ? `<div class="err">${esc(u.error)}</div>` : ""}
+    ${wins}
+    ${(u.details || []).length ? `<div class="details">${u.details.map(d => `<span>${esc(d)}</span>`).join("")}</div>` : ""}
+    <div class="actions">
+      ${a.kind === "claude" ? `<button class="${active ? "" : "primary"}" data-use="${esc(a.id)}" ${u.ok ? "" : "title='This login is not working right now'"}>${active ? "Re-apply" : "Use in Hermes"}</button>` : ""}
+      ${!u.signed_in ? `<button data-signin="${esc(a.id)}">Sign in</button>` : ""}
+      <button class="ghost" data-refresh="${esc(a.id)}">↻</button>
+      <button class="ghost" data-remove="${esc(a.id)}" title="Remove from dashboard">✕</button>
+    </div>
+  </div>`;
+}
+
+function wire() {
+  document.querySelectorAll("[data-use]").forEach(b => b.onclick = async () => {
+    const profiles = [...selectedProfiles];
+    if (!profiles.length) return toast("Tick at least one Hermes profile above.", true);
+    b.disabled = true; b.innerHTML = `<span class="spin"></span>`;
+    try {
+      const r = (await api("/api/use", { account: b.dataset.use, profiles })).result;
+      toast(`${r.profiles.join(", ")} now use ${r.account}. Applies on the next message.`);
+      (r.warnings || []).forEach(w => toast(w, true));
+      native("changed");
+      await load(false);
+    } catch (e) { toast(e.message, true); b.disabled = false; }
+  });
+  document.querySelectorAll("[data-signin]").forEach(b => b.onclick = async () => {
+    try { await api("/api/signin", { account: b.dataset.signin }); toast("Finish signing in in Terminal, then refresh."); } catch (e) { toast(e.message, true); }
+  });
+  document.querySelectorAll("[data-refresh]").forEach(b => b.onclick = async () => {
+    b.innerHTML = `<span class="spin"></span>`;
+    try { await api("/api/refresh", { account: b.dataset.refresh }); await load(false); } catch (e) { toast(e.message, true); }
+  });
+  document.querySelectorAll("[data-remove]").forEach(b => b.onclick = async () => {
+    const a = S.accounts.find(x => x.id === b.dataset.remove);
+    if (!confirm(`Remove "${a.label}" from the dashboard? Its login folder is kept.`)) return;
+    try { await api("/api/remove", { account: a.id }); await load(false); } catch (e) { toast(e.message, true); }
+  });
+  document.querySelectorAll("[data-rename]").forEach(el => el.onclick = async () => {
+    const a = S.accounts.find(x => x.id === el.dataset.rename);
+    const label = prompt("Rename account", a.label);
+    if (!label || label === a.label) return;
+    try { await api("/api/rename", { account: a.id, label }); await load(false); } catch (e) { toast(e.message, true); }
+  });
+  document.querySelectorAll("[data-add]").forEach(el => el.onclick = () => openAdd(el.dataset.add));
+}
+
+function openAdd(kind) {
+  const f = $("#addForm"); f.reset(); if (kind) f.kind.value = kind;
+  $("#addDlg").showModal();
+}
+$("#addBtn").onclick = () => openAdd();
+$("#addDlg").addEventListener("close", async () => {
+  if ($("#addDlg").returnValue !== "ok") return;
+  const f = $("#addForm");
+  try {
+    await api("/api/add", { kind: f.kind.value, label: f.label.value });
+    toast("Added. Finish signing in in the Terminal window, then hit Refresh.");
+    await load(false);
+  } catch (e) { toast(e.message, true); }
+});
+
+async function load(force) {
+  if (busy) return; busy = true;
+  const btn = $("#refresh"); btn.disabled = true; btn.innerHTML = `<span class="spin"></span> Refreshing`;
+  try { S = await api("/api/state" + (force ? "?refresh=1" : "")); render(); }
+  catch (e) { toast("Could not load: " + e.message, true); }
+  finally { busy = false; btn.disabled = false; btn.textContent = "↻ Refresh"; }
+}
+$("#refresh").onclick = () => load(true);
+$("#fullBtn").onclick = () => native("open-full");
+window.aiuShown = () => load(false);
+load(false);
+setInterval(() => load(false), 120000);          // server re-probes anything older than 90s
+setInterval(() => S && render(), 60000);         // keep "resets in" countdowns fresh
+</script>
+</body>
+</html>

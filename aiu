@@ -1,0 +1,6 @@
+#!/bin/bash
+# AI usage dashboard / Hermes Claude account switcher. Runs on the Hermes runtime's Python.
+set -eu
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+PY="${AIU_PYTHON:-/Applications/Hermes Agent.app/Contents/Resources/agent-payload/venv/bin/python}"
+exec "$PY" -I "$DIR/app.py" "$@"

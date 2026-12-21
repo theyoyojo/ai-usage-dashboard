@@ -1,0 +1,11 @@
+# Personal state: which accounts you track and where their logins live
+accounts.json
+accounts.tmp
+logs/
+
+# Build output
+panel-app/.build/
+panel-app/.swiftpm/
+__pycache__/
+*.pyc
+.DS_Store
